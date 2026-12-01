@@ -1,0 +1,11 @@
+{
+  "name": "nextlink-server",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "dependencies": {
+    "google-auth-library": "^9.15.1",
+    "ws": "^8.16.0",
+    "uuid": "^9.0.0"
+  }
+}
