@@ -1,6 +1,7 @@
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 const firebase = require('./firebase');
+const auth = require('./auth');
 
 const PORT = process.env.PORT || 3000;
 const PUSH_SECRET = process.env.PUSH_SECRET || '';
@@ -38,6 +39,20 @@ function readBody(req, limit = 64 * 1024) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (req.method === 'POST' && req.url === '/auth') {
+    try {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const result = await auth.exchange(body.idToken);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (err) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   if (req.method === 'POST' && req.url === '/push') {
     try {
       if (PUSH_SECRET && req.headers['x-push-secret'] !== PUSH_SECRET) {

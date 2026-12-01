@@ -1,0 +1,81 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const admin = require('firebase-admin');
+
+const SERVICE_ACCOUNT = path.join(__dirname, 'firebase-service-account.json');
+
+function loadCredentials() {
+  if (fs.existsSync(SERVICE_ACCOUNT)) {
+    return JSON.parse(fs.readFileSync(SERVICE_ACCOUNT, 'utf8'));
+  }
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (raw) return JSON.parse(raw);
+  const b64 = process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+  if (b64) return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  return null;
+}
+
+const credentials = loadCredentials();
+
+if (credentials && !admin.apps.length) {
+  admin.initializeApp({
+    credential: admin.credential.cert(credentials),
+    projectId: credentials.project_id,
+  });
+}
+
+const JWT_SECRET = process.env.SUPABASE_JWT_SECRET || '';
+const TTL_SECONDS = 3600;
+
+function base64url(input) {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=+$/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function signSupabaseJwt(userId) {
+  if (!JWT_SECRET) throw new Error('SUPABASE_JWT_SECRET not configured');
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64url(
+    JSON.stringify({
+      sub: userId,
+      role: 'authenticated',
+      aud: 'authenticated',
+      iat: now,
+      exp: now + TTL_SECONDS,
+      iss: 'nextlink-bridge',
+    })
+  );
+
+  const data = `${header}.${payload}`;
+  const signature = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(data)
+    .digest('base64')
+    .replace(/=+$/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+
+  return `${data}.${signature}`;
+}
+
+async function exchange(idToken) {
+  if (!idToken || typeof idToken !== 'string') {
+    throw new Error('missing idToken');
+  }
+  if (!admin.apps.length) {
+    throw new Error('firebase admin not configured');
+  }
+
+  const decoded = await admin.auth().verifyIdToken(idToken, true);
+  const token = signSupabaseJwt(decoded.uid);
+
+  return { token, uid: decoded.uid, expiresIn: TTL_SECONDS };
+}
+
+module.exports = { exchange, signSupabaseJwt };
