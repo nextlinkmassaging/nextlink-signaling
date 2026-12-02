@@ -1,7 +1,9 @@
 const http = require('http');
+const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 const firebase = require('./firebase');
 const auth = require('./auth');
+const supabase = require('./supabase');
 
 const PORT = process.env.PORT || 3000;
 const PUSH_SECRET = process.env.PUSH_SECRET || '';
@@ -15,6 +17,7 @@ const RELAY_TYPES = new Set([
 ]);
 
 const clients = new Map();
+const pendingOffers = new Map();
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -49,6 +52,29 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && req.url.startsWith('/call-offer')) {
+    try {
+      const url = new URL(req.url, `http://localhost:${PORT}`);
+      const offerId = url.searchParams.get('id') || '';
+      const pending = pendingOffers.get(offerId);
+
+      if (!pending || pending.expiresAt < Date.now()) {
+        pendingOffers.delete(offerId);
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'expired' }));
+        return;
+      }
+
+      pendingOffers.delete(offerId);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, offerSdp: pending.offerSdp }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
     }
     return;
   }
@@ -106,6 +132,55 @@ function isOnline(userId) {
   return !!target && target.readyState === WebSocket.OPEN;
 }
 
+async function pushCallOffer(from, to, callType, offerSdp) {
+  if (!offerSdp) return;
+
+  try {
+    const [caller, callee] = await Promise.all([
+      supabase.getProfile(from),
+      supabase.getProfile(to),
+    ]);
+
+    if (!callee || !callee.fcm_token) {
+      log('call-push-skip', to, 'no-token');
+      return;
+    }
+
+    const callerName =
+      caller?.full_name || caller?.username || 'Next Link';
+
+    const data = {
+      type: 'call',
+      callerId: from,
+      callerName,
+      callType: callType || 'audio',
+    };
+
+    if (offerSdp.length > 3200) {
+      const offerId = crypto.randomBytes(18).toString('hex');
+      pendingOffers.set(offerId, {
+        from,
+        callType: callType || 'audio',
+        offerSdp,
+        expiresAt: Date.now() + 60_000,
+      });
+      data.offerId = offerId;
+    } else {
+      data.offerSdp = offerSdp;
+    }
+
+    const result = await firebase.sendCallData(callee.fcm_token, data);
+
+    if (result.ok) {
+      log('call-push', from, '->', to, callType || 'audio', data.offerId ? 'stored' : 'inline');
+    } else {
+      log('call-push-error', to, result.status || '', result.error || '');
+    }
+  } catch (err) {
+    log('call-push-failed', to, err.message);
+  }
+}
+
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.userId = null;
@@ -141,6 +216,9 @@ wss.on('connection', (ws, req) => {
 
     const target = clients.get(msg.to);
     if (!target || target.readyState !== WebSocket.OPEN) {
+      if (msg.type === 'call-offer') {
+        pushCallOffer(ws.userId, msg.to, msg.callType, msg.sdp);
+      }
       ws.send(JSON.stringify({ type: 'peer-offline', to: msg.to }));
       log('offline', msg.type, ws.userId, '->', msg.to);
       return;
@@ -177,6 +255,13 @@ setInterval(() => {
     try { ws.ping(); } catch (_) {}
   });
 }, 25000);
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, offer] of pendingOffers) {
+    if (offer.expiresAt < now) pendingOffers.delete(id);
+  }
+}, 15000);
 
 server.listen(PORT, () => log('nextlink signaling listening on', PORT));
 

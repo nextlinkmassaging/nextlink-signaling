@@ -73,4 +73,37 @@ async function send(token, title, body, data = {}, channel = 'nextlink_messages'
   return { ok: true, result: text ? JSON.parse(text) : null };
 }
 
-module.exports = { send, serviceAccountExists: !!credentials };
+async function sendCallData(token, data = {}) {
+  if (!token) return { ok: false, error: 'missing token' };
+
+  const client = await getAuthClient();
+  const { token: accessToken } = await client.getAccessToken();
+
+  const payload = {
+    message: {
+      token,
+      data: Object.fromEntries(
+        Object.entries(data).map(([k, v]) => [k, String(v)])
+      ),
+      android: {
+        priority: 'HIGH',
+        ttl: '45s',
+      },
+    },
+  };
+
+  const res = await fetch(FCM_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await res.text();
+  if (!res.ok) return { ok: false, status: res.status, error: text };
+  return { ok: true, result: text ? JSON.parse(text) : null };
+}
+
+module.exports = { send, sendCallData, serviceAccountExists: !!credentials };
