@@ -69,7 +69,6 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      pendingOffers.delete(offerId);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, offerSdp: pending.offerSdp }));
     } catch (err) {
