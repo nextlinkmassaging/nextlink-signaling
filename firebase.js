@@ -41,20 +41,23 @@ async function send(token, title, body, data = {}, channel = 'nextlink_messages'
   const client = await getAuthClient();
   const { token: accessToken } = await client.getAccessToken();
 
+  // Data-only message: a `notification` payload would be rendered by Google
+  // Play services in background (skipping FCMService and its chat extras), and
+  // `click_action: OPEN_CHAT` has no matching manifest intent-filter.
   const payload = {
     message: {
       token,
-      notification: { title, body },
       data: Object.fromEntries(
-        Object.entries(data).map(([k, v]) => [k, String(v)])
+        Object.entries({
+          type: 'message',
+          channel,
+          title,
+          body,
+          ...data,
+        }).map(([k, v]) => [k, String(v ?? '')])
       ),
       android: {
         priority: 'HIGH',
-        notification: {
-          channel_id: channel,
-          sound: channel === 'nextlink_calls' ? undefined : 'default',
-          click_action: 'OPEN_CHAT',
-        },
       },
     },
   };

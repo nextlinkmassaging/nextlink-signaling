@@ -18,6 +18,44 @@ const RELAY_TYPES = new Set([
 
 const clients = new Map();
 const pendingOffers = new Map();
+const pendingMessages = new Map();
+const presence = new Map();
+
+const OFFLINE_QUEUE_MS = 60_000;
+const OFFLINE_QUEUE_MAX = 200;
+
+const PRESENCE_ONLINE_MS = 75_000;
+
+function touchPresence(userId, online, hidden) {
+  const previous = presence.get(userId);
+  presence.set(userId, {
+    lastSeen: Date.now(),
+    online: typeof online === 'boolean' ? online : previous?.online || false,
+    hidden: typeof hidden === 'boolean' ? hidden : previous?.hidden || false,
+  });
+}
+
+function presenceView(userId) {
+  const record = presence.get(userId);
+  if (!record) return null;
+
+  const fresh = Date.now() - record.lastSeen < PRESENCE_ONLINE_MS;
+  return {
+    online: record.online && fresh && !record.hidden,
+    lastSeen: new Date(record.lastSeen).toISOString(),
+    hidden: record.hidden,
+  };
+}
+
+function requirePresenceUser(req, res) {
+  const payload = auth.bearer(req);
+  if (!payload?.sub) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    return null;
+  }
+  return payload.sub;
+}
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -78,6 +116,124 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && req.url.startsWith('/presence')) {
+    try {
+      const userId = requirePresenceUser(req, res);
+      if (!userId) return;
+
+      const url = new URL(req.url, `http://localhost:${PORT}`);
+      const ids = (url.searchParams.get('ids') || '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .slice(0, 200);
+
+      const result = {};
+      for (const id of ids) {
+        const view = presenceView(id);
+        if (view) result[id] = view;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, presence: result }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/presence/heartbeat') {
+    try {
+      const userId = requirePresenceUser(req, res);
+      if (!userId) return;
+
+      const body = JSON.parse((await readBody(req)) || '{}');
+      touchPresence(userId, true, typeof body.hidden === 'boolean' ? body.hidden : undefined);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/presence/offline') {
+    try {
+      const userId = requirePresenceUser(req, res);
+      if (!userId) return;
+
+      const body = JSON.parse((await readBody(req)) || '{}');
+      touchPresence(userId, false, typeof body.hidden === 'boolean' ? body.hidden : undefined);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/presence/hidden') {
+    try {
+      const userId = requirePresenceUser(req, res);
+      if (!userId) return;
+
+      const body = JSON.parse((await readBody(req)) || '{}');
+      touchPresence(userId, true, !!body.hidden);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (
+    req.method === 'POST' &&
+    (req.url === '/call-reject' || req.url === '/call-end')
+  ) {
+    const type = req.url === '/call-reject' ? 'call-reject' : 'call-end';
+    try {
+      const payload = auth.bearer(req);
+      if (!payload?.sub) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+        return;
+      }
+
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const to = typeof body.to === 'string' ? body.to.trim() : '';
+      if (!to || to === payload.sub) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid recipient' }));
+        return;
+      }
+
+      const outbound = { type, from: payload.sub, to };
+      const target = clients.get(to);
+      let delivered = false;
+      if (target && target.readyState === WebSocket.OPEN) {
+        try {
+          target.send(JSON.stringify(outbound));
+          delivered = true;
+        } catch (_) {}
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, delivered }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
   if (req.method === 'POST' && req.url === '/push') {
     try {
       if (PUSH_SECRET && req.headers['x-push-secret'] !== PUSH_SECRET) {
@@ -110,8 +266,15 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server });
 
-function register(ws, userId) {
+function register(ws, userId, token) {
   if (!userId || typeof userId !== 'string') return;
+  const payload = auth.verifyToken(token);
+  if (!payload || payload.sub !== userId) {
+    try { ws.send(JSON.stringify({ type: 'error', error: 'unauthorized' })); } catch (_) {}
+    try { ws.close(4001, 'unauthorized'); } catch (_) {}
+    log('rejected unauthorized register for', userId);
+    return;
+  }
   if (clients.get(userId) === ws) return;
 
   const previous = clients.get(userId);
@@ -123,12 +286,54 @@ function register(ws, userId) {
   clients.set(userId, ws);
 
   ws.send(JSON.stringify({ type: 'registered', userId }));
-  log('register', userId, '| online:', clients.size);
+  log('registered signaling user', userId);
+  flushQueue(ws, userId);
 }
 
 function isOnline(userId) {
   const target = clients.get(userId);
   return !!target && target.readyState === WebSocket.OPEN;
+}
+
+function queueFor(userId, payload) {
+  const now = Date.now();
+  let queue = pendingMessages.get(userId);
+  if (!queue) {
+    queue = [];
+    pendingMessages.set(userId, queue);
+  }
+
+  // Only call offers are queued, and only the newest offer per caller is kept.
+  queue = queue.filter(
+    (entry) =>
+      entry.expiresAt > now &&
+      !(
+        entry.payload.type === 'call-offer' &&
+        payload.type === 'call-offer' &&
+        entry.payload.from === payload.from
+      )
+  );
+  queue.push({ payload, expiresAt: now + OFFLINE_QUEUE_MS });
+  if (queue.length > OFFLINE_QUEUE_MAX) queue.splice(0, queue.length - OFFLINE_QUEUE_MAX);
+  pendingMessages.set(userId, queue);
+  log('queued', payload.type, 'for offline', userId, 'depth', queue.length);
+}
+
+function flushQueue(ws, userId) {
+  const queue = pendingMessages.get(userId);
+  if (!queue || queue.length === 0) return;
+
+  pendingMessages.delete(userId);
+  const now = Date.now();
+  let sent = 0;
+  for (const entry of queue) {
+    if (entry.expiresAt <= now) continue;
+    try {
+      ws.send(JSON.stringify(entry.payload));
+      sent += 1;
+    } catch (_) {}
+  }
+  log('flushed', sent, 'queued signaling message(s) to', userId);
 }
 
 async function pushCallOffer(from, to, callType, offerSdp) {
@@ -141,7 +346,6 @@ async function pushCallOffer(from, to, callType, offerSdp) {
     ]);
 
     if (!callee || !callee.fcm_token) {
-      log('call-push-skip', to, 'no-token');
       return;
     }
 
@@ -170,13 +374,11 @@ async function pushCallOffer(from, to, callType, offerSdp) {
 
     const result = await firebase.sendCallData(callee.fcm_token, data);
 
-    if (result.ok) {
-      log('call-push', from, '->', to, callType || 'audio', data.offerId ? 'stored' : 'inline');
-    } else {
-      log('call-push-error', to, result.status || '', result.error || '');
+    if (!result.ok) {
+      return;
     }
   } catch (err) {
-    log('call-push-failed', to, err.message);
+    return;
   }
 }
 
@@ -184,13 +386,11 @@ wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.userId = null;
 
-  const ip = req.socket.remoteAddress;
-  log('connect', ip, req.url || '');
-
   try {
     const url = new URL(req.url, `http://localhost:${PORT}`);
     const pre = url.searchParams.get('userId');
-    if (pre) register(ws, pre);
+    const preToken = url.searchParams.get('token');
+    if (pre && preToken) register(ws, pre, preToken);
   } catch (_) {}
 
   ws.on('pong', () => { ws.isAlive = true; });
@@ -201,7 +401,12 @@ wss.on('connection', (ws, req) => {
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'register') {
-      register(ws, msg.userId);
+      register(ws, msg.userId, msg.token);
+      return;
+    }
+
+    if (msg.type === 'ping') {
+      try { ws.send(JSON.stringify({ type: 'pong', t: Date.now() })); } catch (_) {}
       return;
     }
 
@@ -211,37 +416,37 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (!RELAY_TYPES.has(msg.type)) return;
-    if (!msg.to || typeof msg.to !== 'string') return;
+    if (!msg.to || typeof msg.to !== 'string' || msg.to === ws.userId) return;
 
+    const outbound = Object.assign({}, msg, { from: ws.userId });
     const target = clients.get(msg.to);
     if (!target || target.readyState !== WebSocket.OPEN) {
       if (msg.type === 'call-offer') {
+        queueFor(msg.to, outbound);
         pushCallOffer(ws.userId, msg.to, msg.callType, msg.sdp);
+        try { ws.send(JSON.stringify({ type: 'peer-offline', to: msg.to })); } catch (_) {}
+        log('peer offline', msg.to, 'offer queued');
+      } else {
+        log('peer offline', msg.to, 'dropped', msg.type);
       }
-      ws.send(JSON.stringify({ type: 'peer-offline', to: msg.to }));
-      log('offline', msg.type, ws.userId, '->', msg.to);
       return;
     }
 
-    const outbound = Object.assign({}, msg, { from: ws.userId });
     try {
       target.send(JSON.stringify(outbound));
-      log('relay', msg.type, ws.userId, '->', msg.to);
+      log('relayed', msg.type, 'from', ws.userId, 'to', msg.to);
     } catch (err) {
-      log('relay-error', err.message);
+      log('relay failed', msg.type, 'to', msg.to, err.message);
     }
   });
 
   ws.on('close', () => {
     if (ws.userId && clients.get(ws.userId) === ws) {
       clients.delete(ws.userId);
-      log('disconnect', ws.userId, '| online:', clients.size);
-    } else {
-      log('disconnect', ip);
     }
   });
 
-  ws.on('error', (err) => log('socket-error', ip, err.message));
+  ws.on('error', (err) => {});
 });
 
 setInterval(() => {
@@ -259,6 +464,14 @@ setInterval(() => {
   const now = Date.now();
   for (const [id, offer] of pendingOffers) {
     if (offer.expiresAt < now) pendingOffers.delete(id);
+  }
+  for (const [id, queue] of pendingMessages) {
+    const alive = queue.filter((entry) => entry.expiresAt > now);
+    if (alive.length === 0) pendingMessages.delete(id);
+    else pendingMessages.set(id, alive);
+  }
+  for (const [id, record] of presence) {
+    if (now - record.lastSeen > 24 * 60 * 60 * 1000) presence.delete(id);
   }
 }, 15000);
 

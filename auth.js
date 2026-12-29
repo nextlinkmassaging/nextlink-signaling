@@ -84,6 +84,43 @@ function signSupabaseJwt(firebaseUid) {
   return `${data}.${signature}`;
 }
 
+function verifyToken(token) {
+  if (!JWT_SECRET || !token) return null;
+
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  const data = `${parts[0]}.${parts[1]}`;
+  const expected = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(data)
+    .digest('base64')
+    .replace(/=+$/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+
+  const provided = parts[2];
+  if (provided.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return null;
+
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload.sub || payload.iss !== 'nextlink-bridge') return null;
+    if (payload.exp && payload.exp < now) return null;
+    if (payload.role !== 'authenticated') return null;
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
+
+function bearer(req) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  return verifyToken(header.slice(7).trim());
+}
+
 async function exchange(idToken) {
   if (!idToken || typeof idToken !== 'string') {
     throw new Error('missing idToken');
@@ -103,4 +140,10 @@ async function exchange(idToken) {
   };
 }
 
-module.exports = { exchange, signSupabaseJwt, supabaseIdFromFirebaseUid };
+module.exports = {
+  exchange,
+  signSupabaseJwt,
+  supabaseIdFromFirebaseUid,
+  verifyToken,
+  bearer,
+};
