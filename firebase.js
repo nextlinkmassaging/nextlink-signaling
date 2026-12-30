@@ -3,6 +3,7 @@ const path = require('path');
 const { GoogleAuth } = require('google-auth-library');
 
 const SERVICE_ACCOUNT = path.join(__dirname, 'firebase-service-account.json');
+const MAX_DATA_BYTES = 3400;
 
 function loadCredentials() {
   if (fs.existsSync(SERVICE_ACCOUNT)) {
@@ -35,30 +36,54 @@ function getAuthClient() {
   return authClientPromise;
 }
 
-async function send(token, title, body, data = {}, channel = 'nextlink_messages') {
-  if (!token) return { ok: false, error: 'missing token' };
+function stringifyData(data = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined || v === null || v === '') continue;
+    const s = String(v);
+    if (s === 'undefined' || s === 'null') continue;
+    out[k] = s;
+  }
+  return out;
+}
+
+function normalizeTtl(ttl) {
+  if (!ttl) return undefined;
+  if (typeof ttl === 'number' && Number.isFinite(ttl)) {
+    return `${Math.max(1, Math.round(ttl))}s`;
+  }
+  const s = String(ttl).trim();
+  if (/^\d+s$/.test(s)) return s;
+  if (/^\d+$/.test(s)) return `${s}s`;
+  return undefined;
+}
+
+/**
+ * Data-only FCM HTTP v1 sender.
+ * Data-only keeps delivery inside FCMService in foreground AND background;
+ * `notification` payloads would bypass the app when backgrounded.
+ */
+async function sendData(token, data = {}, options = {}) {
+  if (!token || typeof token !== 'string') return { ok: false, error: 'missing token' };
 
   const client = await getAuthClient();
   const { token: accessToken } = await client.getAccessToken();
 
-  // Data-only message: a `notification` payload would be rendered by Google
-  // Play services in background (skipping FCMService and its chat extras), and
-  // `click_action: OPEN_CHAT` has no matching manifest intent-filter.
+  const stringData = stringifyData(data);
+  if (stringData.offerSdp && Buffer.byteLength(JSON.stringify(stringData), 'utf8') > MAX_DATA_BYTES) {
+    delete stringData.offerSdp;
+  }
+
+  const android = { priority: 'HIGH' };
+  const ttl = normalizeTtl(options.ttl);
+  if (ttl) android.ttl = ttl;
+  if (options.collapseKey) android.collapseKey = String(options.collapseKey).slice(0, 64);
+
   const payload = {
     message: {
       token,
-      data: Object.fromEntries(
-        Object.entries({
-          type: 'message',
-          channel,
-          title,
-          body,
-          ...data,
-        }).map(([k, v]) => [k, String(v ?? '')])
-      ),
-      android: {
-        priority: 'HIGH',
-      },
+      data: stringData,
+      android,
     },
   };
 
@@ -72,41 +97,76 @@ async function send(token, title, body, data = {}, channel = 'nextlink_messages'
   });
 
   const text = await res.text();
-  if (!res.ok) return { ok: false, status: res.status, error: text };
+  if (!res.ok) {
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
+    const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+    const detailCode = details
+      .map((d) => d && (d.errorCode || d.type))
+      .filter(Boolean)
+      .join(' ');
+    const errText = `${parsed?.error?.message || ''} ${detailCode} ${text}`;
+    const unregistered =
+      res.status === 404 ||
+      /UNREGISTERED|NOT_FOUND|registration token.*not.*valid/i.test(errText);
+    const invalidToken = /INVALID_ARGUMENT/.test(errText) && stringData && res.status === 400 &&
+      /token/i.test(errText);
+    return {
+      ok: false,
+      status: res.status,
+      error: text,
+      unregistered,
+      invalidToken,
+    };
+  }
   return { ok: true, result: text ? JSON.parse(text) : null };
 }
 
-async function sendCallData(token, data = {}) {
-  if (!token) return { ok: false, error: 'missing token' };
-
-  const client = await getAuthClient();
-  const { token: accessToken } = await client.getAccessToken();
-
-  const payload = {
-    message: {
-      token,
-      data: Object.fromEntries(
-        Object.entries(data).map(([k, v]) => [k, String(v)])
-      ),
-      android: {
-        priority: 'HIGH',
-        ttl: '45s',
-      },
+async function send(token, title, body, data = {}, channel = 'nextlink_messages', options = {}) {
+  return sendData(
+    token,
+    {
+      type: 'message',
+      channel,
+      title,
+      body,
+      ...data,
     },
-  };
-
-  const res = await fetch(FCM_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
-
-  const text = await res.text();
-  if (!res.ok) return { ok: false, status: res.status, error: text };
-  return { ok: true, result: text ? JSON.parse(text) : null };
+    { ttl: '3600s', ...options }
+  );
 }
 
-module.exports = { send, sendCallData, serviceAccountExists: !!credentials };
+async function sendCallData(token, data = {}, options = {}) {
+  return sendData(token, data, { ttl: '45s', ...options });
+}
+
+async function sendToTokens(tokens, data, options = {}) {
+  const unique = Array.from(new Set((tokens || []).filter((t) => typeof t === 'string' && t)));
+  const results = [];
+  let okCount = 0;
+  let cursor = 0;
+  const concurrency = Math.min(8, Math.max(1, unique.length));
+  async function worker() {
+    while (cursor < unique.length) {
+      const idx = cursor++;
+      const token = unique[idx];
+      try {
+        const r = await sendData(token, data, options);
+        results.push({ token, ...r });
+        if (r.ok) okCount += 1;
+      } catch (err) {
+        results.push({ token, ok: false, error: err.message });
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return { ok: okCount > 0, okCount, failCount: unique.length - okCount, results };
+}
+
+module.exports = {
+  send,
+  sendCallData,
+  sendData,
+  sendToTokens,
+  serviceAccountExists: !!credentials,
+};

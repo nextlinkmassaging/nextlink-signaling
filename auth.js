@@ -115,10 +115,22 @@ function verifyToken(token) {
   }
 }
 
-function bearer(req) {
-  const header = req.headers.authorization || '';
+function bearerTokenString(req) {
+  const header = (req && req.headers && req.headers.authorization) || '';
   if (!header.startsWith('Bearer ')) return null;
-  return verifyToken(header.slice(7).trim());
+  const token = header.slice(7).trim();
+  return token || null;
+}
+
+function bearerRaw(req) {
+  const token = bearerTokenString(req);
+  if (!token) return null;
+  return verifyToken(token) ? token : null;
+}
+
+function bearer(req) {
+  const token = bearerTokenString(req);
+  return token ? verifyToken(token) : null;
 }
 
 async function exchange(idToken) {
@@ -146,4 +158,5 @@ module.exports = {
   supabaseIdFromFirebaseUid,
   verifyToken,
   bearer,
+  bearerRaw,
 };
