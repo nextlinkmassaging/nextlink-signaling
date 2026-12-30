@@ -17,11 +17,25 @@ const {
 const pushRules = require('./pushRules');
 const { createVanishSweeper } = require('./vanishSessions');
 const { createProService } = require('./proRoutes');
+const { createBanGuard } = require('./banGuard');
+const { createAdminPlatformService } = require('./adminPlatformService');
 const { createLinkPreviewApi } = require('./linkPreviewRoutes');
 const { sanitizeLogArg, createOrphanScheduler } = require('./callPrivacy');
 const { createIceServerApi } = require('./iceServers');
 
 const proService = createProService({ supabaseApi: supabase, env: process.env, logger: log });
+const banGuard = createBanGuard({ supabaseApi: supabase, logger: log });
+const adminPlatformService = createAdminPlatformService({
+  supabaseApi: supabase,
+  firebaseApi: firebase,
+  banGuard,
+  env: process.env,
+  logger: log,
+  authApi: auth,
+  isOnline: (uid) => isOnline(uid),
+  getOnlineCount: () => countOnlineUsers(),
+  disconnectUser: (uid, code, reason) => disconnectUserSockets(uid, code, reason),
+});
 const linkPreviewApi = createLinkPreviewApi({ supabaseApi: supabase, env: process.env, logger: log });
 const iceServerApi = createIceServerApi({ env: process.env, logger: log });
 
@@ -154,11 +168,32 @@ function requireAuthUser(req, res) {
     sendJson(res, 401, { ok: false, error: 'unauthorized' });
     return null;
   }
-  return { userId: payload.sub, rawJwt };
+  if (banGuard.isKnownBanned(payload.sub)) {
+    sendJson(res, 403, { ok: false, error: 'account_banned' });
+    return null;
+  }
+  if (banGuard.isSuspended(payload.sub)) {
+    sendJson(res, 403, { ok: false, error: 'account_suspended' });
+    return null;
+  }
+  if (banGuard.isSessionRevoked(payload.sub, payload.iat)) {
+    sendJson(res, 401, { ok: false, error: 'session_revoked' });
+    return null;
+  }
+  return { userId: payload.sub, rawJwt, payload };
 }
 
 function isOnline(userId) {
   return pushRules.hasOpenSocket(clients, userId, WebSocket.OPEN);
+}
+
+function countOnlineUsers() {
+  let count = 0;
+  for (const userId of clients.keys()) {
+    if (banGuard.isKnownBanned(userId) || banGuard.isSuspended(userId)) continue;
+    if (isOnline(userId)) count += 1;
+  }
+  return count;
 }
 
 function sendWsJson(targetWs, payload) {
@@ -171,7 +206,23 @@ function sendWsJson(targetWs, payload) {
   }
 }
 
+function disconnectUserSockets(userId, code = 4003, reason = 'account_banned') {
+  const userMap = clients.get(userId);
+  if (!userMap || typeof userMap.values !== 'function') return;
+  const closeCode = Number.isInteger(code) && code >= 1000 && code <= 4999 ? code : 4003;
+  const closeReason = cleanStr(reason, 120) || 'disconnected';
+  for (const targetWs of Array.from(userMap.values())) {
+    sendWsJson(targetWs, { type: 'error', error: closeReason });
+    try { targetWs.close(closeCode, closeReason); } catch (_) {}
+  }
+}
+
+function disconnectBannedUser(userId) {
+  disconnectUserSockets(userId, 4003, 'account_banned');
+}
+
 function sendWsToUser(userId, payload) {
+  if (!userId || banGuard.isKnownBanned(userId) || banGuard.isSuspended(userId)) return false;
   const userMap = clients.get(userId);
   if (!userMap || typeof userMap.values !== 'function') return false;
   let sent = false;
@@ -469,6 +520,16 @@ function processAnswer({ calleeId, targetCallerId, sdp, callId, deviceId, rawJwt
     return { ok: false, code, error };
   };
 
+  if (calleeId) {
+    let answerBlockReason = null;
+    if (banGuard.isKnownBanned(calleeId)) answerBlockReason = 'account_banned';
+    else if (banGuard.isSuspended(calleeId)) answerBlockReason = 'account_suspended';
+    else if (adminPlatformService.isMaintenanceMode()) answerBlockReason = 'maintenance_mode';
+    else if (!adminPlatformService.isFeatureEnabled('calling')) answerBlockReason = 'feature_disabled';
+    else if (banGuard.isRestricted(calleeId, 'calling')) answerBlockReason = 'feature_restricted';
+    if (answerBlockReason) return fail(403, answerBlockReason);
+  }
+
   if (typeof sdp !== 'string' || !sdp.trim() || sdp.length > 200_000) {
     return fail(400, 'invalid_sdp');
   }
@@ -572,6 +633,23 @@ function handleWsOffer(ws, msg) {
   const from = ws.userId;
   const to = cleanStr(msg.to, 128);
   if (!to || to === from) return;
+  let offerBlockReason = null;
+  if (banGuard.isKnownBanned(from)) offerBlockReason = 'account_banned';
+  else if (banGuard.isSuspended(from)) offerBlockReason = 'account_suspended';
+  else if (adminPlatformService.isMaintenanceMode()) offerBlockReason = 'maintenance_mode';
+  else if (!adminPlatformService.isFeatureEnabled('calling')) offerBlockReason = 'feature_disabled';
+  else if (banGuard.isRestricted(from, 'calling')) offerBlockReason = 'feature_restricted';
+  else if (banGuard.isKnownBanned(to) || banGuard.isSuspended(to)) offerBlockReason = 'unavailable';
+  if (offerBlockReason) {
+    sendWsJson(ws, {
+      type: 'call-end',
+      from: to,
+      to: from,
+      callId: cleanId(msg.callId) || undefined,
+      reason: offerBlockReason,
+    });
+    return;
+  }
   if (typeof msg.sdp !== 'string' || !msg.sdp || msg.sdp.length > 200_000) return;
 
   const blockedCached = blockCacheGet(from, to);
@@ -723,6 +801,41 @@ function register(ws, userId, token, deviceId, clientRole) {
     return;
   }
 
+  if (banGuard.isSessionRevoked(userId, payload.iat)) {
+    sendWsJson(ws, { type: 'error', error: 'session_revoked' });
+    try { ws.close(4004, 'session_revoked'); } catch (_) {}
+    return;
+  }
+
+  if (banGuard.isKnownBanned(userId) || banGuard.isSuspended(userId)) {
+    const reason = banGuard.isKnownBanned(userId) ? 'account_banned' : 'account_suspended';
+    sendWsJson(ws, { type: 'error', error: reason });
+    try { ws.close(4003, reason); } catch (_) {}
+    log('rejected moderated register for', userId, reason);
+    return;
+  }
+
+  banGuard.checkFull(userId).then((st) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (banGuard.isSessionRevoked(userId, payload.iat)) {
+      sendWsJson(ws, { type: 'error', error: 'session_revoked' });
+      try { ws.close(4004, 'session_revoked'); } catch (_) {}
+      return;
+    }
+    if (st && (st.banned || st.suspended || banGuard.isKnownBanned(userId) || banGuard.isSuspended(userId))) {
+      const reason = (st.banned || banGuard.isKnownBanned(userId)) ? 'account_banned' : 'account_suspended';
+      sendWsJson(ws, { type: 'error', error: reason });
+      try { ws.close(4003, reason); } catch (_) {}
+      log('rejected moderated register for', userId, reason);
+      return;
+    }
+    completeRegister(ws, userId, token, deviceId, clientRole);
+  }).catch(() => {
+    if (ws.readyState === WebSocket.OPEN) completeRegister(ws, userId, token, deviceId, clientRole);
+  });
+}
+
+function completeRegister(ws, userId, token, deviceId, clientRole) {
   const cleanDeviceId = cleanStr(deviceId, 128) || ws.deviceId || '';
   const role = cleanStr(clientRole, 32) || ws.clientRole || 'default';
   if (ws.userId && ws.userId !== userId) {
@@ -740,6 +853,7 @@ function register(ws, userId, token, deviceId, clientRole) {
   ws.token = token;
   orphanScheduler.cancel(userId);
   touchPresence(userId, true, undefined);
+  adminPlatformService.recordBridgeUser(userId, null);
 
   sendWsJson(ws, { type: 'registered', userId, deviceId: cleanDeviceId || undefined, role });
   log('registered signaling user', userId, 'role', role);
@@ -767,6 +881,7 @@ function handleWsMessage(ws, raw) {
   }
 
   if (!ws.userId) return;
+  if (banGuard.isKnownBanned(ws.userId) || banGuard.isSuspended(ws.userId)) return;
   if (msg.type === 'presence') {
     if (typeof msg.userId !== 'string' || !msg.userId) return;
     sendWsJson(ws, { type: 'presence', userId: msg.userId, online: isOnline(msg.userId) });
@@ -788,6 +903,8 @@ function handleWsMessage(ws, raw) {
       handleWsClose(ws, msg, 'end');
       return;
     case 'ice-candidate': {
+      if (adminPlatformService.isMaintenanceMode() || !adminPlatformService.isFeatureEnabled('calling')) return;
+      if (banGuard.isRestricted(ws.userId, 'calling')) return;
       const to = cleanStr(msg.to, 128);
       if (!to || to === ws.userId) return;
       if (typeof msg.candidate !== 'string' || !msg.candidate) return;
@@ -809,6 +926,19 @@ function handleWsMessage(ws, raw) {
 
 async function handleNotifyMessage(req, res, authInfo) {
   const { userId: sub, rawJwt } = authInfo;
+  if (adminPlatformService.isMaintenanceMode()) {
+    sendJson(res, 503, { ok: false, error: 'maintenance_mode' });
+    return;
+  }
+  if (banGuard.isRestricted(sub, 'messaging')) {
+    sendJson(res, 403, { ok: false, error: 'feature_restricted' });
+    return;
+  }
+  if (!adminPlatformService.isFeatureEnabled('messaging')) {
+    sendJson(res, 403, { ok: false, error: 'feature_disabled' });
+    return;
+  }
+  adminPlatformService.recordBridgeUser(sub, null);
   let body;
   try {
     body = await readJsonBody(req, 16 * 1024);
@@ -987,7 +1117,12 @@ async function handleHttpRequest(req, res) {
   }
 
   try {
-    if (pathname === '/pro/health' || pathname.startsWith('/pro/admin/')) {
+    if (pathname === '/pro/admin' || pathname.startsWith('/pro/admin/')) {
+      await adminPlatformService.handleHttp(req, res, pathname, { requireAuthUser, readJsonBody, sendJson });
+      return;
+    }
+
+    if (pathname === '/pro/health') {
       await proService.handleHttp(req, res, pathname, { requireAuthUser, readJsonBody, sendJson });
       return;
     }
@@ -1006,6 +1141,19 @@ async function handleHttpRequest(req, res) {
       try {
         const body = await readJsonBody(req, 64 * 1024);
         const result = await auth.exchange(body.idToken);
+        if (result && result.supabaseId) {
+          let st = null;
+          try { st = await banGuard.checkFull(result.supabaseId, { force: true }); } catch (_) {}
+          if ((st && st.banned) || banGuard.isKnownBanned(result.supabaseId)) {
+            sendJson(res, 403, { ok: false, error: 'account_banned' });
+            return;
+          }
+          if ((st && st.suspended) || banGuard.isSuspended(result.supabaseId)) {
+            sendJson(res, 403, { ok: false, error: 'account_suspended' });
+            return;
+          }
+          adminPlatformService.recordBridgeUser(result.supabaseId, result.uid);
+        }
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 401, { error: err.message });
@@ -1539,9 +1687,15 @@ function createRuntime() {
     }
   }, 2_000));
 
+  timers.push(setInterval(() => {
+    banGuard.refreshAllBanned().catch(() => {});
+  }, 30_000));
+
   const vanishSweeper = createVanishSweeper({ logger: log });
   vanishSweeper.start();
   proService.start();
+  adminPlatformService.start();
+  banGuard.refreshAllBanned().catch(() => {});
 
   for (const timer of timers) timer.unref();
 
@@ -1550,9 +1704,10 @@ function createRuntime() {
     orphanScheduler.stop();
     vanishSweeper.stop();
     proService.stop();
+    adminPlatformService.stop();
   });
 
-  return { server, wss, timers, vanishSweeper, proService };
+  return { server, wss, timers, vanishSweeper, proService, banGuard, adminPlatformService };
 }
 
 if (require.main === module) {
@@ -1576,4 +1731,8 @@ module.exports = {
   closeCallSync,
   processAnswer,
   dispatchClosePush,
+  banGuard,
+  adminPlatformService,
+  disconnectBannedUser,
+  disconnectUserSockets,
 };

@@ -136,6 +136,86 @@ async function send(token, title, body, data = {}, channel = 'nextlink_messages'
   );
 }
 
+/**
+ * Rich notification + data FCM HTTP v1 sender for admin campaigns/announcements.
+ * Uses `notification` so Android renders it natively when backgrounded/killed on
+ * channel `nextlink_messages`, plus stringified `data` (campaignId, deepLink, etc.).
+ * Never sends click_action; https:// deep links go on android.notification.link.
+ */
+async function sendRich(token, payload = {}, options = {}) {
+  if (!token || typeof token !== 'string') return { ok: false, error: 'missing token' };
+  try {
+    const title = String(payload.title || '').slice(0, 200);
+    const body = String(payload.body || '').slice(0, 4000);
+    const imageUrl = /^https:\/\//i.test(String(payload.imageUrl || '')) ? String(payload.imageUrl) : null;
+    const deepLink = /^https:\/\//i.test(String(payload.deepLink || '')) ? String(payload.deepLink) : null;
+
+    const client = await getAuthClient();
+    const { token: accessToken } = await client.getAccessToken();
+
+    const stringData = stringifyData({
+      type: 'announcement',
+      title,
+      body,
+      campaignId: payload.campaignId || (payload.data && payload.data.campaignId) || '',
+      ...(imageUrl ? { imageUrl } : {}),
+      ...(deepLink ? { deepLink } : {}),
+      ...(payload.data || {}),
+    });
+
+    const android = {
+      priority: 'HIGH',
+      ttl: normalizeTtl(options.ttl) || '86400s',
+      notification: {
+        channel_id: options.channel || 'nextlink_messages',
+        sound: 'default',
+        ...(imageUrl ? { image: imageUrl } : {}),
+        ...(deepLink ? { link: deepLink } : {}),
+      },
+    };
+    if (options.collapseKey) android.collapseKey = String(options.collapseKey).slice(0, 64);
+
+    const message = {
+      token,
+      notification: {
+        title,
+        body,
+        ...(imageUrl ? { image: imageUrl } : {}),
+      },
+      data: stringData,
+      android,
+    };
+
+    const res = await fetch(FCM_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message }),
+    });
+
+    const text = await res.text();
+    if (!res.ok) {
+      let parsed = null;
+      try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
+      const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+      const detailCode = details.map((d) => d && (d.errorCode || d.type)).filter(Boolean).join(' ');
+      const errText = `${parsed?.error?.message || ''} ${detailCode} ${text}`;
+      const unregistered =
+        res.status === 404 ||
+        /UNREGISTERED|NOT_FOUND|registration token.*not.*valid/i.test(errText);
+      const invalidToken = /INVALID_ARGUMENT/.test(errText) && res.status === 400 && /token/i.test(errText);
+      return { ok: false, status: res.status, error: text.slice(0, 500), unregistered, invalidToken };
+    }
+    let parsedOk = null;
+    try { parsedOk = text ? JSON.parse(text) : null; } catch (_) {}
+    return { ok: true, result: parsedOk };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err || 'send_failed').slice(0, 300) };
+  }
+}
+
 async function sendCallData(token, data = {}, options = {}) {
   return sendData(token, data, { ttl: '45s', ...options });
 }
@@ -165,6 +245,7 @@ async function sendToTokens(tokens, data, options = {}) {
 
 module.exports = {
   send,
+  sendRich,
   sendCallData,
   sendData,
   sendToTokens,
